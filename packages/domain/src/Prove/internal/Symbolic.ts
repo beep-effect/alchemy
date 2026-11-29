@@ -888,6 +888,239 @@ export const fits = (value: V, ast: SchemaAST.AST, run?: Run): string => {
   }
 };
 
+/** Every part holds: `"false"` when one is known not to, `undefined` when one is not known and none is false. */
+const allKnown = (parts: ReadonlyArray<string | undefined>): string | undefined =>
+  parts.includes("false")
+    ? "false"
+    : parts.includes(undefined)
+      ? undefined
+      : all(parts as ReadonlyArray<string>);
+
+/** One part holds: `"true"` when one is known to, `undefined` when one is not known and none is true. */
+const anyKnown = (parts: ReadonlyArray<string | undefined>): string | undefined =>
+  parts.includes("true")
+    ? "true"
+    : parts.includes(undefined)
+      ? undefined
+      : any(parts as ReadonlyArray<string>);
+
+/** The values the prover sees into: of any other, what a schema says is not known. */
+const SEEN: ReadonlyArray<V["_tag"]> = [
+  "Num",
+  "Big",
+  "Str",
+  "Bool",
+  "Null",
+  "Undef",
+  "Term",
+  "Obj",
+  "Arr",
+  "List",
+  "Time",
+];
+
+/** The objects whose fields are the real one's own keys: a struct reads them key by key. */
+const KEYED: ReadonlyArray<Brand["kind"] | undefined> = [undefined, "Data", "Event", "Rejection", "Command"];
+
+/**
+ * Whether a value is one a schema allows, exactly: what `Schema.is` answers,
+ * and so what a tagged union's guard answers of its case. `"true"` or
+ * `"false"` where it is known, a formula of the inputs where they decide it,
+ * and `undefined` where the prover cannot say exactly: a check it does not
+ * read or does not apply, a kind of schema it does not model, a value it
+ * cannot see into. Unlike `fits`, it never answers `true` for what it did not
+ * read. A part this path already assumes of an input is true, so asking it of
+ * an input the schema made adds no condition.
+ */
+export const decides = (value: V, ast: SchemaAST.AST, run?: Run): string | undefined => {
+  if (!SEEN.includes(value._tag)) return undefined;
+  const checks = checksOf(ast);
+  const sort = value._tag === "Term" ? value.term.sort : undefined;
+  /** What the checks say of a term, without what this path assumes already. */
+  const checked = (formulas: ReadonlyArray<string>): string =>
+    all(formulas.filter((formula) => run?.conditions.includes(formula) !== true));
+  /** Whether a property's field is one its schema allows: a key that is not written is refused unless it may be left out. */
+  const property = (
+    signature: SchemaAST.PropertySignature,
+    held: V | undefined,
+  ): string | undefined => {
+    if (held?._tag === "Pending") {
+      // A field no code looked at is the one the input held: it fits where it came from.
+      if (
+        alike(held.ast as SchemaAST.AST, signature.type) &&
+        (!held.optional || isOptional(signature.type))
+      )
+        return "true";
+      if (!run) return undefined;
+      return property(signature, resolve(held, run));
+    }
+    // One that may be `undefined` must still be written.
+    return held === undefined
+      ? isOptional(signature.type)
+        ? "true"
+        : "false"
+      : decides(held, signature.type, run);
+  };
+  const shape = (): string | undefined => {
+    switch (ast._tag) {
+      case "Unknown":
+      case "Any":
+      // `Schema.is(Schema.Void)` allows every value.
+      case "Void":
+        return "true";
+      case "Never":
+        return "false";
+      case "String":
+        if (value._tag === "Str") return String(long(checks, value.value.length));
+        return value._tag === "Term" && sort === "String"
+          ? checked(checkFormulas(checks, "String", value.term.text))
+          : "false";
+      // A pattern, which the prover does not read: it refuses only what is no text.
+      case "TemplateLiteral":
+        return value._tag === "Str" || sort === "String" ? undefined : "false";
+      case "BigInt":
+        if (value._tag === "Big") return String(passes(checks, value.value));
+        return value._tag === "Term" && value.big === true
+          ? checked(checkFormulas(checks, "Int", value.term.text))
+          : "false";
+      case "Number":
+        // `NaN` and the infinities pass or not by `isFinite`, which is not kept apart.
+        if (value._tag === "Num")
+          return Number.isFinite(value.value)
+            ? String(
+                passes(checks, value.value) &&
+                  (!checks.integer || Number.isSafeInteger(value.value)),
+              )
+            : undefined;
+        if (value._tag !== "Term" || value.big === true || (sort !== "Int" && sort !== "Real"))
+          return "false";
+        // JavaScript rounds a division: what its checks say of it is not what they say of the term.
+        if (value.quotient !== undefined) return undefined;
+        return checked([
+          // `isInt` is `Number.isSafeInteger`: whole, and no further from nought than 2^53 - 1. A whole number the
+          // solver holds is taken to be that near (the prover's stated assumption); any other number is asked.
+          ...(checks.integer && sort === "Real"
+            ? [
+                `(is_int ${value.term.text})`,
+                `(>= ${value.term.text} ${literal("Real", -Number.MAX_SAFE_INTEGER)})`,
+                `(<= ${value.term.text} ${literal("Real", Number.MAX_SAFE_INTEGER)})`,
+              ]
+            : []),
+          ...checkFormulas(checks, sort, value.term.text),
+        ]);
+      case "Boolean":
+        return String(value._tag === "Bool" || sort === "Bool");
+      case "Null":
+        return String(value._tag === "Null");
+      case "Undefined":
+        return String(value._tag === "Undef");
+      case "Literal": {
+        const literal: unknown = ast.literal;
+        if (typeof literal === "bigint") {
+          if (value._tag === "Big") return String(value.value === literal);
+          return value._tag === "Term" && value.big === true
+            ? `(= ${value.term.text} ${Smt.big(literal).text})`
+            : "false";
+        }
+        if (value._tag === "Str" || value._tag === "Num" || value._tag === "Bool")
+          return String(value.value === literal);
+        if (value._tag !== "Term" || value.big === true) return "false";
+        // JavaScript rounds a division: whether it is the literal is not what the solver's quotient says.
+        if (value.quotient !== undefined && typeof literal === "number") return undefined;
+        const term =
+          typeof literal === "string" && sort === "String"
+            ? Smt.string(literal)
+            : typeof literal === "boolean" && sort === "Bool"
+              ? Smt.bool(literal)
+              : typeof literal === "number" && sort === "Int" && Number.isInteger(literal)
+                ? Smt.int(literal)
+                : typeof literal === "number" && sort === "Real"
+                  ? Smt.real(literal)
+                  : undefined;
+        return term ? `(= ${value.term.text} ${term.text})` : "false";
+      }
+      case "Objects": {
+        if (ast.indexSignatures.length > 0) return undefined;
+        if (value._tag === "Null" || value._tag === "Undef") return "false";
+        if (value._tag !== "Obj")
+          // A struct with no key allows everything but `null` and `undefined`; one with a key refuses what is no
+          // object, and reads an array or a moment key by key, which the prover does not.
+          return ast.propertySignatures.length > 0 &&
+            (value._tag === "Str" ||
+              value._tag === "Num" ||
+              value._tag === "Big" ||
+              value._tag === "Bool" ||
+              value._tag === "Term")
+            ? "false"
+            : undefined;
+        if (!KEYED.includes(value.brand?.kind)) return undefined;
+        return allKnown(
+          ast.propertySignatures.map((signature) =>
+            property(signature, value.fields[String(signature.name)]),
+          ),
+        );
+      }
+      case "Arrays": {
+        if (ast.rest.length > 1 || ast.elements.some(isOptional)) return undefined;
+        // A list no code looked at is the one the input held: it fits where it came from.
+        if (value._tag === "List" && value.ast === ast) return "true";
+        if (value._tag === "List" && !run) return undefined;
+        const list = value._tag === "List" && run ? force(value, run) : value;
+        if (list._tag !== "Arr") return "false";
+        if (!long(checks, list.items.length)) return "false";
+        if (list.items.length < ast.elements.length) return "false";
+        if (list.items.length > ast.elements.length && ast.rest.length === 0) return "false";
+        return allKnown(
+          list.items.map((item, index) => {
+            const member = ast.elements[index] ?? ast.rest[0];
+            return member === undefined ? "true" : decides(item, member, run);
+          }),
+        );
+      }
+      case "Union":
+        return anyKnown(ast.types.map((member) => decides(value, member, run)));
+      case "Declaration": {
+        if (isDecimal(ast)) {
+          const decimal = Brands.decimalOf(value);
+          if (!decimal) return "false";
+          return Brands.isKnown(decimal)
+            ? String(within(checks, decimal))
+            : checked(checkFormulas(checks, "Real", decimal.text));
+        }
+        if (isOption(ast) && ast.typeParameters[0]) {
+          const option = Value.optionOf(value);
+          if (!option) return "false";
+          return option._tag === "None"
+            ? "true"
+            : decides(option.value, ast.typeParameters[0], run);
+        }
+        return representationOf(ast.annotations)?.id === `${ID}DateTimeUtc` &&
+          value._tag === "Time"
+          ? "true"
+          : undefined;
+      }
+      default:
+        return undefined;
+    }
+  };
+  const shaped = shape();
+  // The kinds whose case above applies the checks `checksOf` reads. On any other kind (a union, a struct, a
+  // literal) a check is one the prover does not apply, so it must not be passed over as if it held.
+  const applied =
+    ast._tag === "String" ||
+    ast._tag === "Number" ||
+    ast._tag === "BigInt" ||
+    ast._tag === "Arrays" ||
+    isDecimal(ast);
+  const passedOver = !applied && (ast.checks?.length ?? 0) > 0;
+  // A value of another shape is refused whatever a check the prover does not read would say.
+  return shaped === "false"
+    ? "false"
+    : checks.unread.length > 0 || passedOver
+      ? undefined
+      : shaped;
+};
+
 /** A reason a counterexample's input cannot be built as a real value. */
 export interface Unbuildable {
   readonly _tag: "Unbuildable";

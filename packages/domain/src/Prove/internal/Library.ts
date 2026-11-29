@@ -752,6 +752,17 @@ export const make = (host: Host) => {
     ...matchModels,
     "effect/pipe:": piped,
     "effect/Function:pipe": piped,
+    // `Schema.is(schema)`: a function of a value, which says whether the schema allows it.
+    "effect/Schema:is": ([schema], site) => {
+      const made = schema && Known.real(schema);
+      if (!schema || !made) return wrongArguments(site, "Schema.is");
+      const name = `Schema.is(${nameOf(schema)})`;
+      return Effect.succeed(
+        native("Schema.is", ([value], at) =>
+          value ? isOf(made.value, name, value, at) : wrongArguments(at, "Schema.is"),
+        ),
+      );
+    },
     "effect/Option:some": ([value]) => Effect.succeed(Value.some(value ?? Value.undef)),
     "effect/Option:none": () => Effect.succeed(Value.none),
     "effect/Option:fromNullishOr": fromNullable(["Null", "Undef"]),
@@ -1446,6 +1457,53 @@ export const make = (host: Host) => {
     }
   };
 
+  /** The name of an event's, a rejection's or a command's class: the library tells such a class by it. */
+  const domainTag = (u: unknown): string | undefined => {
+    const cls = u as { readonly kind?: unknown; readonly tag?: unknown };
+    return typeof u === "function" &&
+      (DOMAIN as ReadonlyArray<unknown>).includes(cls.kind) &&
+      typeof cls.tag === "string"
+      ? cls.tag
+      : undefined;
+  };
+
+  /** How a schema is named in a message: as the file names it, where the prover knows the name. */
+  const nameOf = (schema: V): string =>
+    schema._tag === "Host" ? schema.name : schema._tag === "Lib" ? schema.path.join(".") : "a schema";
+
+  /**
+   * Whether a value is one a schema allows, as `Schema.is` answers: a tagged
+   * union's guard is `Schema.is` of its case. Where the prover cannot say what
+   * it answers (a check it does not read or does not apply, a value it cannot
+   * see into), the call is not read: it never answers yes for what it did not
+   * read.
+   */
+  const isOf = (schema: unknown, name: string, value: V, site: Site): Eval<V> => {
+    const tag = domainTag(schema);
+    if (tag !== undefined) {
+      // An event, a rejection or a command the prover saw made is of the class with its name. The source is loaded
+      // once for the prover and once by whoever asked for the proof, so one class can be two objects.
+      const made =
+        value._tag === "Obj" && value.brand !== undefined && DOMAIN.includes(value.brand.kind)
+          ? domainTag(value.brand.cls)
+          : undefined;
+      if (made !== undefined) return Effect.succeed(Value.bool(made === tag));
+      return PLAIN.includes(value._tag)
+        ? Effect.succeed(Value.bool(false))
+        : Effect.fail(Value.notTranslated(site, `asks ${name} of a value the prover did not see made`));
+    }
+    const ast = Symbolic.typeOf(schema);
+    const formula = ast && Symbolic.decides(value, ast, host.current.run);
+    return formula === undefined
+      ? Effect.fail(
+          Value.notTranslated(
+            site,
+            `asks ${name} of a value, where the prover does not read the schema or the value exactly`,
+          ),
+        )
+      : Effect.succeed(Compare.fromTruth(formula));
+  };
+
   /**
    * `Status.guards`, `Status.isAnyOf`, `Status.match` and `Status.matchOrElse`
    * of a tagged union: each reads the value's tag, and a guard also asks that
@@ -1457,12 +1515,20 @@ export const make = (host: Host) => {
     const seen = (value: V | undefined): value is V =>
       value !== undefined && value._tag !== "Opaque" && value._tag !== "Applied";
     /** Whether the value's tag is the one named, known or as a formula. */
-    const tagged = (value: V, tag: string, site: Site): Eval<boolean | string> =>
-      value._tag !== "Obj" || (value.brand !== undefined && Brands.SEALED.has(value.brand.kind))
-        ? Effect.succeed(false)
-        : host
-            .equal(value.fields[union.tag] ?? Value.undef, Value.str(tag), site)
-            .pipe(Effect.flatMap((equal) => host.truth(equal, site)));
+    const tagged = (value: V, tag: string, site: Site): Eval<boolean | string> => {
+      if (value._tag !== "Obj" || (value.brand !== undefined && Brands.SEALED.has(value.brand.kind)))
+        return Effect.succeed(false);
+      const held = value.fields[union.tag];
+      const field =
+        (held?._tag === "Pending" ? Symbolic.resolve(held, host.current.run) : held) ?? Value.undef;
+      // The library finds a case under the text a tag turns into (`1` under "1"): the prover reads a tag that is
+      // text, or not there, and no other.
+      return field._tag === "Str" ||
+        field._tag === "Undef" ||
+        (field._tag === "Term" && field.term.sort === "String")
+        ? host.equal(field, Value.str(tag), site).pipe(Effect.flatMap((equal) => host.truth(equal, site)))
+        : Effect.fail(Value.notTranslated(site, "matches on a field the prover does not model"));
+    };
     /** The case's handler, called with the value: the first case whose tag the value has. */
     const matching = (
       value: V | undefined,
@@ -1489,12 +1555,12 @@ export const make = (host: Host) => {
           Object.fromEntries(
             Object.entries(union.cases).map(([tag, member]) => [
               tag,
-              native(`${name}.guards.${tag}`, ([value], site) => {
-                const ast = Symbolic.typeOf(member);
-                return seen(value) && ast
-                  ? Effect.succeed(Compare.fromTruth(Symbolic.fits(value, ast, host.current.run)))
-                  : wrongArguments(site, `${name}.guards.${tag}`);
-              }),
+              native(`${name}.guards.${tag}`, ([value], site) =>
+                // `Schema.is` of the whole case, not its tag alone.
+                seen(value)
+                  ? isOf(member, `${name}.guards.${tag}`, value, site)
+                  : wrongArguments(site, `${name}.guards.${tag}`),
+              ),
             ]),
           ),
         );
@@ -1502,7 +1568,7 @@ export const make = (host: Host) => {
         return native(`${name}.isAnyOf`, ([tags], site) => {
           const names = Kit.tagsOf(tags);
           return names === undefined
-            ? wrongArguments(site, `${name}.isAnyOf`)
+            ? Effect.fail(Value.notTranslated(site, `${name}.isAnyOf is given cases the prover cannot see`))
             : Effect.succeed(
                 native(`${name}.isAnyOf`, ([value], at) =>
                   seen(value)
@@ -1613,6 +1679,12 @@ export const make = (host: Host) => {
     },
   };
 };
+
+/** The kinds of a domain class: what `Schema.is` of one tells by the class's name. */
+const DOMAIN: ReadonlyArray<string> = ["Event", "Rejection", "Command"];
+
+/** The values that are never an instance of a class: `Schema.is` of an event's class says no to each. */
+const PLAIN: ReadonlyArray<V["_tag"]> = ["Num", "Big", "Str", "Bool", "Null", "Undef", "Term", "Arr", "List"];
 
 /** The functions of `effect/Array` that `effect/Chunk` has under the same name, doing the same. */
 const CHUNK: ReadonlySet<string> = new Set([
