@@ -1,6 +1,8 @@
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+import type * as SchemaAST from "effect/SchemaAST";
 import * as Brands from "./Brands.ts";
 import * as Compare from "./Compare.ts";
 import { fromTruth, isQuotient, same, textual, truth } from "./Compare.ts";
@@ -99,6 +101,40 @@ const fromHost = (value: unknown, name: string): V =>
             : value === undefined
               ? Value.undef
               : { _tag: "Host", value, name };
+
+/**
+ * What `Schema.make` adds to a struct written without some of its fields: each field left out that has a
+ * constructor default takes it, as the real `make` gives it, and so in a struct held inside one. A default is read
+ * only when it is a value already there (`Effect.succeed(0)`, `Schema.tag("Open")`) and a number, a text, a truth
+ * or `null`. For any other the answer names the field, and the caller says the code is not read.
+ */
+const withDefaults = (
+  made: V,
+  ast: SchemaAST.AST,
+): { readonly made: V } | { readonly unread: string } => {
+  if (ast._tag !== "Objects" || made._tag !== "Obj") return { made };
+  const fields: Record<string, V> = { ...made.fields };
+  for (const property of ast.propertySignatures) {
+    const key = String(property.name);
+    const held = fields[key];
+    const given = property.type.context?.constructorDefault;
+    if (held !== undefined && held._tag !== "Undef") {
+      const inner = withDefaults(held, property.type);
+      if ("unread" in inner) return inner;
+      fields[key] = inner.made;
+      continue;
+    }
+    if (given === undefined) continue;
+    if (held !== undefined || !Exit.isExit(given) || !Exit.isSuccess(given)) return { unread: key };
+    const value: unknown = given.value;
+    if (
+      !(typeof value === "number" || typeof value === "string" || typeof value === "boolean" || value === null)
+    )
+      return { unread: key };
+    fields[key] = fromHost(value, key);
+  }
+  return { made: made.brand ? Value.obj(fields, made.brand) : Value.obj(fields) };
+};
 
 const child = (parent: Scope | undefined): Scope => ({ variables: new Map(), parent });
 
@@ -1009,10 +1045,19 @@ export const make = (loader: Loader, run: Run): Interpreter => {
           return {
             _tag: "Native",
             name: `${value.name}.make`,
-            call: ([made]) =>
-              made && Symbolic.assumeFits(made, ast, current.run)
-                ? Effect.succeed(made)
-                : Effect.fail(new Value.Infeasible()),
+            // A field left to its constructor default is the default, as the real `make` gives it.
+            call: ([made], at) => {
+              if (!made) return Effect.fail(new Value.Infeasible());
+              const filled = withDefaults(made, ast);
+              if ("unread" in filled)
+                return fail(
+                  at,
+                  `leaves ${filled.unread} of ${value.name}.make to a default the prover does not read`,
+                );
+              return Symbolic.assumeFits(filled.made, ast, current.run)
+                ? Effect.succeed(filled.made)
+                : Effect.fail(new Value.Infeasible());
+            },
           };
         }
         return (
